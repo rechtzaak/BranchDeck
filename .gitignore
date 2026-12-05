@@ -1,0 +1,7 @@
+/build*/
+/staging/
+/dist/
+*.exe
+*.obj
+*.zip
+node_modules/
