@@ -1,0 +1,86 @@
+name: BranchDeck Windows build and release
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      ref: ${{ steps.prepare.outputs.ref }}
+      first: ${{ steps.prepare.outputs.first }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=BranchDeck-v0.1.0-source.zip
+          if [ ! -f CMakeLists.txt ] && [ -f "$archive" ]; then
+            printf '%s  %s\n' fa42fb634e8ae9981e62015b204703e3aed811a637e3a14dea75d9f4f22348d2 "$archive" | sha256sum -c -
+            unzip -q "$archive" -d "$RUNNER_TEMP/branchdeck-source"
+            cp -R "$RUNNER_TEMP/branchdeck-source/branchdeck/"{CMakeLists.txt,README.md,.gitignore,src,demo,tools,tests} ./
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add -- CMakeLists.txt README.md .gitignore src demo tools tests
+            git rm -- "$archive"
+            git commit -m 'Add BranchDeck v0.1.0 source and demo'
+            git push origin HEAD:main
+            echo 'first=true' >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f CMakeLists.txt ]; then
+            echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+  build:
+    needs: source
+    if: always() && (needs.source.outputs.ref != '' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.ref || github.sha }}
+      - run: cmake -S . -B build -A x64
+      - run: cmake --build build --config Release
+      - run: ctest --test-dir build -C Release --output-on-failure
+      - run: cmake --install build --config Release --prefix staging
+      - shell: pwsh
+        run: |
+          Compress-Archive -Path 'staging/*' -DestinationPath BranchDeck-windows-x64.zip
+          $hash = (Get-FileHash BranchDeck-windows-x64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  BranchDeck-windows-x64.zip" | Set-Content SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BranchDeck-windows-x64
+          path: |
+            BranchDeck-windows-x64.zip
+            SHA256SUMS.txt
+          if-no-files-found: error
+  release:
+    needs: [source, build]
+    if: always() && needs.build.result == 'success' && (needs.source.outputs.first == 'true' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: BranchDeck-windows-x64
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          INITIAL_SHA: ${{ needs.source.outputs.ref }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$INITIAL_SHA" ]; then
+            gh release create v0.1.0 BranchDeck-windows-x64.zip SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$INITIAL_SHA" --title 'BranchDeck v0.1.0' --notes 'First Windows x64 release. Run two local Git branches side by side in separate worktrees and on separate ports. Includes a Vite demo. Git for Windows and Node.js are required; the executable is unsigned.'
+          else
+            gh release create "$RELEASE_TAG" BranchDeck-windows-x64.zip SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+          fi
